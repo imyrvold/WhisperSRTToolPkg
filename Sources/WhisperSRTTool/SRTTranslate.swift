@@ -1,0 +1,745 @@
+import Foundation
+
+// MARK: - Errors
+
+struct RuntimeError: Error, CustomStringConvertible {
+    let description: String
+}
+
+// MARK: - Helpers
+
+func expandTilde(_ path: String) -> String {
+    if path.hasPrefix("~") {
+        return (path as NSString).expandingTildeInPath
+    }
+    return path
+}
+
+func fileExists(_ path: String) -> Bool {
+    FileManager.default.fileExists(atPath: path)
+}
+
+func ensureParentDir(for path: String) throws {
+    let url = URL(fileURLWithPath: path)
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+}
+
+func env(_ name: String) -> String? { ProcessInfo.processInfo.environment[name] }
+
+// MARK: - OpenAI (Responses API) — native Swift translator
+
+struct OpenAIAPIErrorEnvelope: Decodable {
+    struct APIError: Decodable {
+        let message: String
+        let type: String?
+        let param: String?
+        let code: String?
+    }
+    let error: APIError
+}
+
+struct OpenAIResponsesResponse: Decodable {
+    struct OutputItem: Decodable {
+        struct ContentItem: Decodable {
+            let type: String
+            let text: String?
+        }
+        let type: String
+        let role: String?
+        let content: [ContentItem]?
+    }
+
+    struct ResponseError: Decodable {
+        let message: String
+        let type: String?
+        let param: String?
+        let code: String?
+    }
+
+    let id: String?
+    let status: String?
+    let error: ResponseError?
+    let output: [OutputItem]?
+}
+
+struct OpenAIResponsesRequest: Encodable {
+    struct InputItem: Encodable {
+        let role: String
+        let content: String
+    }
+    struct Reasoning: Encodable {
+        let effort: String
+    }
+
+    let model: String
+    let input: [InputItem]
+    let reasoning: Reasoning?
+    let max_output_tokens: Int?
+}
+
+final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+
+    init(_ value: T? = nil) {
+        self.value = value
+    }
+
+    func set(_ newValue: T?) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func get() -> T? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+func httpPostJSONSync(url: URL, apiKey: String, jsonBody: Data) throws -> Data {
+    var req = URLRequest(url: url)
+    req.httpMethod = "POST"
+    req.httpBody = jsonBody
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+
+    let sem = DispatchSemaphore(value: 0)
+
+    let dataBox = LockedBox<Data>()
+    let errBox = LockedBox<Error>()
+
+    URLSession.shared.dataTask(with: req) { data, response, error in
+        defer { sem.signal() }
+
+        if let error {
+            errBox.set(error)
+            return
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            errBox.set(RuntimeError(description: "Ugyldig HTTP-respons fra OpenAI"))
+            return
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            if let data,
+               let env = try? JSONDecoder().decode(OpenAIAPIErrorEnvelope.self, from: data) {
+                errBox.set(RuntimeError(description: "OpenAI-feil (\(http.statusCode)): \(env.error.message)"))
+            } else {
+                let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? "(ingen body)"
+                errBox.set(RuntimeError(description: "OpenAI-feil (\(http.statusCode)): \(body)"))
+            }
+            return
+        }
+
+        dataBox.set(data ?? Data())
+    }.resume()
+
+    sem.wait()
+
+    if let err = errBox.get() { throw err }
+    return dataBox.get() ?? Data()
+}
+
+func extractOutputText(from response: OpenAIResponsesResponse) -> String {
+    var parts: [String] = []
+    for item in response.output ?? [] {
+        guard item.type == "message" else { continue }
+        for c in item.content ?? [] {
+            if c.type == "output_text", let t = c.text {
+                parts.append(t)
+            }
+        }
+    }
+    return parts.joined(separator: "")
+}
+
+func openAITranslateBatch(
+    lines: [String],
+    fullTargetLanguage: String,
+    model: String,
+    reasoningEffort: String,
+    maxOutputTokens: Int,
+    apiKey: String
+) throws -> [String] {
+    let batchText = lines.joined(separator: "\n")
+    let prompt =
+        "Translate the following movie subtitle lines directly to \(fullTargetLanguage). " +
+        "Keep the tone natural. Do not merge lines. " +
+        "Return exactly the same number of lines as input. " +
+        "Do not include line numbers or timestamps, just the text.\n\n" +
+        batchText
+
+    let url = URL(string: "https://api.openai.com/v1/responses")!
+
+    // Some models (e.g. gpt-4o-mini) do not support reasoning.effort.
+    // Only include it for GPT-5* models.
+    let reasoning: OpenAIResponsesRequest.Reasoning? = {
+        let v = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return nil }
+        guard model.lowercased().hasPrefix("gpt-5") else { return nil }
+        return .init(effort: v)
+    }()
+
+    let reqObj = OpenAIResponsesRequest(
+        model: model,
+        input: [.init(role: "user", content: prompt)],
+        reasoning: reasoning,
+        max_output_tokens: maxOutputTokens
+    )
+
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = []
+    let body = try encoder.encode(reqObj)
+
+    let data = try httpPostJSONSync(url: url, apiKey: apiKey, jsonBody: body)
+    let decoded = try JSONDecoder().decode(OpenAIResponsesResponse.self, from: data)
+
+    if let err = decoded.error {
+        throw RuntimeError(description: "OpenAI-feil: \(err.message)")
+    }
+
+    let text = extractOutputText(from: decoded).trimmingCharacters(in: .whitespacesAndNewlines)
+    // Split preserving empty trailing lines as best as possible
+    var out = text.components(separatedBy: "\n")
+
+    // Enforce exact line count
+    if out.count != lines.count {
+        if out.count < lines.count {
+            out.append(contentsOf: Array(repeating: "", count: lines.count - out.count))
+        } else {
+            out = Array(out.prefix(lines.count))
+        }
+    }
+
+    return out
+}
+
+func computeSrtOutputPath(inputFile: String, targetLang: String) -> String {
+    let pattern = "\\.[a-z0-9-]+\\.original\\.srt$"
+    if let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+        let range = NSRange(location: 0, length: inputFile.utf16.count)
+        if re.firstMatch(in: inputFile, options: [], range: range) != nil {
+            let replacement = ".\(targetLang).srt"
+            return re.stringByReplacingMatches(in: inputFile, options: [], range: range, withTemplate: replacement)
+        }
+    }
+    if inputFile.contains(".original.") {
+        return inputFile.replacingOccurrences(of: ".original.", with: ".\(targetLang).")
+    }
+    return inputFile + ".\(targetLang).srt"
+}
+
+func translateSrtNative(inputFile: String, targetLang: String) throws {
+    let langMap: [String: String] = [
+        "no": "Norwegian",
+        "nb": "Norwegian Bokmål",
+        "nn": "Norwegian Nynorsk",
+        "en": "English",
+        "ru": "Russian",
+        "es": "Spanish",
+        "fr": "French",
+        "de": "German"
+    ]
+
+    let fullLang = langMap[targetLang] ?? targetLang
+
+    guard let apiKey = env("OPENAI_API_KEY"), !apiKey.isEmpty else {
+        throw RuntimeError(description: "Fant ikke OPENAI_API_KEY. Sett den som miljøvariabel.")
+    }
+
+    let model = env("OPENAI_MODEL") ?? "gpt-5-mini"
+    let reasoningEffort = env("OPENAI_REASONING_EFFORT") ?? "low"
+    let maxOutputTokens = Int(env("OPENAI_MAX_OUTPUT_TOKENS") ?? "1200") ?? 1200
+
+    let outputFile = computeSrtOutputPath(inputFile: inputFile, targetLang: targetLang)
+    let batchSize = Int(env("SRT_BATCH_LINES") ?? "30") ?? 30
+
+    print("📖  Leser: \(inputFile)")
+    let usesReasoning = model.lowercased().hasPrefix("gpt-5")
+    if usesReasoning {
+        print("🧠  Bruker OpenAI (\(model), reasoning=\(reasoningEffort)) for å oversette til: \(fullLang)")
+    } else {
+        print("🧠  Bruker OpenAI (\(model)) for å oversette til: \(fullLang)")
+    }
+
+    let contents: String
+    do {
+        contents = try String(contentsOfFile: inputFile, encoding: .utf8)
+    } catch {
+        throw RuntimeError(description: "Kunne ikke lese filen: \(error)")
+    }
+
+    let lines = contents.components(separatedBy: .newlines)
+    // Preserve newline endings similar to Python: we will add "\n" on write.
+
+    let timeRegex = try NSRegularExpression(pattern: "\\d{2}:\\d{2}:\\d{2},\\d{3} --> \\d{2}:\\d{2}:\\d{2},\\d{3}", options: [])
+
+    var translatedLines = lines
+    var textBuffer: [String] = []
+    var indexBuffer: [Int] = []
+
+    func isTimestampLine(_ s: String) -> Bool {
+        let range = NSRange(location: 0, length: s.utf16.count)
+        return timeRegex.firstMatch(in: s, options: [], range: range) != nil
+    }
+
+    func isDigitsOnly(_ s: String) -> Bool {
+        guard !s.isEmpty else { return false }
+        return s.allSatisfy { $0.isNumber }
+    }
+
+    func hasAlpha(_ s: String) -> Bool {
+        return s.unicodeScalars.contains { CharacterSet.letters.contains($0) }
+    }
+
+    var count = 0
+
+    func flushBuffer() throws {
+        if textBuffer.isEmpty { return }
+
+        do {
+            let resultLines = try openAITranslateBatch(
+                lines: textBuffer,
+                fullTargetLanguage: fullLang,
+                model: model,
+                reasoningEffort: reasoningEffort,
+                maxOutputTokens: maxOutputTokens,
+                apiKey: apiKey
+            )
+
+            for (i, translated) in resultLines.enumerated() {
+                let originalIdx = indexBuffer[i]
+                translatedLines[originalIdx] = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } catch {
+            // Keep original text for this block
+            fputs("\n⚠️  AI-feil: \(error). Bruker originaltekst for denne blokken.\n", stderr)
+        }
+
+        textBuffer.removeAll(keepingCapacity: true)
+        indexBuffer.removeAll(keepingCapacity: true)
+
+        // Progress
+        let msg = "\r⏳  Behandler linje \(count) av \(lines.count)..."
+        FileHandle.standardOutput.write(Data(msg.utf8))
+    }
+
+    for i in 0..<lines.count {
+        let line = lines[i]
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let isText = !(isTimestampLine(trimmed) || isDigitsOnly(trimmed) || trimmed.isEmpty)
+
+        if isText && hasAlpha(trimmed) {
+            textBuffer.append(trimmed)
+            indexBuffer.append(i)
+
+            if textBuffer.count >= batchSize {
+                try flushBuffer()
+            }
+        }
+
+        count += 1
+    }
+
+    try flushBuffer()
+
+    print("\n✅  Ferdig! Lagret til: \(outputFile)")
+
+    // Write file with \n line endings like Python implementation.
+    let outText = translatedLines.joined(separator: "\n") + "\n"
+    do {
+        try outText.write(toFile: outputFile, atomically: true, encoding: .utf8)
+    } catch {
+        throw RuntimeError(description: "Kunne ikke skrive output: \(error)")
+    }
+}
+
+// MARK: - Process running
+
+@discardableResult
+func runProcess(
+    _ executable: String,
+    _ args: [String],
+    environment: [String: String] = [:],
+    stdin: Any? = nil,
+    stdout: Any? = FileHandle.standardOutput,
+    stderr: Any? = FileHandle.standardError,
+    currentDirectory: String? = nil
+) throws -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: executable)
+    p.arguments = args
+
+    var envMerged = ProcessInfo.processInfo.environment
+    for (k, v) in environment { envMerged[k] = v }
+    p.environment = envMerged
+
+    if let currentDirectory {
+        p.currentDirectoryURL = URL(fileURLWithPath: currentDirectory)
+    }
+
+    if let stdin { p.standardInput = stdin }
+    if let stdout { p.standardOutput = stdout }
+    if let stderr { p.standardError = stderr }
+
+    try p.run()
+    p.waitUntilExit()
+    return p.terminationStatus
+}
+
+func runFfmpegToWhisperPipeline(
+    ffmpeg: String,
+    whisperCLI: String,
+    inputFile: String,
+    modelPath: String,
+    sourceLang: String,
+    batchSize: Int,
+    entropyThreshold: Double,
+    outputPrefix: String
+) throws {
+    // Many whisper-cli builds are more reliable when given a WAV file path (instead of stdin).
+    // So we first extract a temp 16kHz mono WAV with ffmpeg, then run whisper-cli on that file.
+
+    let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("WhisperSRTTool", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+    let wavURL = tmpDir.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+    let wavPath = wavURL.path
+
+    // Optionally keep wav for debugging
+    let keepWav = (env("KEEP_WAV") == "1")
+    defer {
+        if !keepWav {
+            try? FileManager.default.removeItem(atPath: wavPath)
+        }
+    }
+
+    // ---- Step A: ffmpeg → WAV file
+    let ffmpegProc = Process()
+
+    if ffmpeg.contains("/") {
+        ffmpegProc.executableURL = URL(fileURLWithPath: ffmpeg)
+        ffmpegProc.arguments = [
+            "-nostdin",
+            "-y",
+            "-i", inputFile,
+            "-f", "wav",
+            "-ar", "16000",
+            "-ac", "1",
+            "-c:a", "pcm_s16le",
+            "-loglevel", "error",
+            wavPath
+        ]
+    } else {
+        ffmpegProc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        ffmpegProc.arguments = [
+            ffmpeg,
+            "-nostdin",
+            "-y",
+            "-i", inputFile,
+            "-f", "wav",
+            "-ar", "16000",
+            "-ac", "1",
+            "-c:a", "pcm_s16le",
+            "-loglevel", "error",
+            wavPath
+        ]
+    }
+
+    ffmpegProc.standardOutput = FileHandle.standardOutput
+    ffmpegProc.standardError = FileHandle.standardError
+
+    print("🎧  Ekstraherer lyd (WAV): \(wavPath)")
+    try ffmpegProc.run()
+    ffmpegProc.waitUntilExit()
+
+    if ffmpegProc.terminationStatus != 0 {
+        throw RuntimeError(description: "ffmpeg feilet (exit \(ffmpegProc.terminationStatus)).")
+    }
+
+    guard fileExists(wavPath) else {
+        throw RuntimeError(description: "ffmpeg fullførte, men fant ikke WAV: \(wavPath)")
+    }
+
+    // ---- Step B: whisper-cli on WAV file
+    let whisperProc = Process()
+    whisperProc.executableURL = URL(fileURLWithPath: whisperCLI)
+    whisperProc.arguments = [
+        "-m", modelPath,
+        "-l", sourceLang,
+        "-bs", String(batchSize),
+        "-et", String(entropyThreshold),
+        "-osrt",
+        "-f", wavPath,
+        "-of", outputPrefix
+    ]
+    whisperProc.standardOutput = FileHandle.standardOutput
+    whisperProc.standardError = FileHandle.standardError
+
+    print("📝  Kjører whisper-cli på WAV...")
+    try whisperProc.run()
+    whisperProc.waitUntilExit()
+
+    if whisperProc.terminationStatus != 0 {
+        throw RuntimeError(description: "whisper-cli feilet (exit \(whisperProc.terminationStatus)).")
+    }
+}
+
+// MARK: - CLI parsing
+
+struct ParsedArgs {
+    var positionals: [String] = []
+    var options: [String: String] = [:]
+    var flags: Set<String> = []
+}
+
+func parseArgs(_ raw: [String]) throws -> ParsedArgs {
+    var out = ParsedArgs()
+    var i = 0
+    while i < raw.count {
+        let a = raw[i]
+        if a.hasPrefix("--") {
+            let key = String(a.dropFirst(2))
+            // boolean flags
+            if key == "no-translate" || key == "help" {
+                out.flags.insert(key)
+                i += 1
+                continue
+            }
+            // key=value support
+            if let eq = key.firstIndex(of: "=") {
+                let k = String(key[..<eq])
+                let v = String(key[key.index(after: eq)...])
+                out.options[k] = v
+                i += 1
+                continue
+            }
+            // consume next as value
+            guard i + 1 < raw.count else {
+                throw RuntimeError(description: "Mangler verdi for --\(key)")
+            }
+            out.options[key] = raw[i + 1]
+            i += 2
+        } else if a.hasPrefix("-") {
+            // small set of short flags: -h
+            if a == "-h" {
+                out.flags.insert("help")
+                i += 1
+            } else {
+                throw RuntimeError(description: "Ukjent flag: \(a)")
+            }
+        } else {
+            out.positionals.append(a)
+            i += 1
+        }
+    }
+    return out
+}
+
+func usage() -> String {
+    return #"""
+WhisperSRTTool — Swift SPM CLI som kjører ffmpeg → whisper.cpp → OpenAI (Responses API)
+
+Bruk:
+  whisper-srt run <videofil> [til_språk] [fra_språk] [--opsjoner]
+  whisper-srt transcribe <videofil> [fra_språk] [--opsjoner]
+  whisper-srt translate <fil.srt> <til_språk> [--opsjoner]
+
+Standard-opsjoner (kan også settes via miljøvariabler):
+  --whisper-bin <path>     (env: WHISPER_BIN)
+  --model <path>           (env: WHISPER_MODEL)
+  --ffmpeg <path>          (env: FFMPEG_BIN, default: ffmpeg)
+  --openai-model <name>    (env: OPENAI_MODEL, default: gpt-5-mini)
+  --reasoning <level>      (env: OPENAI_REASONING_EFFORT, default: low)  // low|medium|high
+  --max-output <tokens>    (env: OPENAI_MAX_OUTPUT_TOKENS, default: 1200)
+
+Whisper tuning:
+  --batch-size <int>       (default: 5)
+  --entropy <double>       (default: 2.4)
+
+Pipeline:
+  --no-translate           Bare lag .<fra>.original.srt
+
+Eksempler:
+  whisper-srt run film.mp4 no auto --whisper-bin ~/Developer/whisper.cpp/build/bin/whisper-cli --model ~/Developer/whisper.cpp/models/ggml-medium.bin
+  OPENAI_API_KEY=... OPENAI_MODEL=gpt-5-mini whisper-srt translate film.auto.original.srt no
+"""#
+}
+
+// MARK: - Commands
+
+func resolveExecutable(_ nameOrPath: String) -> String {
+    let p = expandTilde(nameOrPath)
+    if p.contains("/") { return p }
+    // Let /usr/bin/env find it
+    return "/usr/bin/env"
+}
+
+func argsForEnvExec(_ nameOrPath: String, args: [String]) -> (String, [String]) {
+    let p = expandTilde(nameOrPath)
+    if p.contains("/") {
+        return (p, args)
+    }
+    return ("/usr/bin/env", [p] + args)
+}
+
+func transcribeCommand(_ raw: [String]) throws -> String {
+    let parsed = try parseArgs(raw)
+    if parsed.flags.contains("help") {
+        print(usage())
+        exit(0)
+    }
+    guard parsed.positionals.count >= 1 else {
+        throw RuntimeError(description: "Mangler videofil.\n\n\(usage())")
+    }
+    let inputFile = expandTilde(parsed.positionals[0])
+    let sourceLang = parsed.positionals.count >= 2 ? parsed.positionals[1] : (parsed.options["source"] ?? "auto")
+
+    guard fileExists(inputFile) else {
+        throw RuntimeError(description: "Finner ikke filen: \(inputFile)")
+    }
+
+    let whisperBin = expandTilde(parsed.options["whisper-bin"] ?? env("WHISPER_BIN") ?? "")
+    let modelPath = expandTilde(parsed.options["model"] ?? env("WHISPER_MODEL") ?? "")
+    let ffmpegBin = parsed.options["ffmpeg"] ?? env("FFMPEG_BIN") ?? "ffmpeg"
+
+    guard !whisperBin.isEmpty else {
+        throw RuntimeError(description: "Mangler whisper-cli path. Sett --whisper-bin eller WHISPER_BIN")
+    }
+    guard !modelPath.isEmpty else {
+        throw RuntimeError(description: "Mangler modell path. Sett --model eller WHISPER_MODEL")
+    }
+
+    let batchSize = Int(parsed.options["batch-size"] ?? "5") ?? 5
+    let entropy = Double(parsed.options["entropy"] ?? "2.4") ?? 2.4
+
+    let dir = (inputFile as NSString).deletingLastPathComponent
+    let base = ((inputFile as NSString).lastPathComponent as NSString).deletingPathExtension
+    let outputPrefix = parsed.options["output-prefix"]
+        .map(expandTilde)
+        ?? "\(dir)/\(base).\(sourceLang).original"
+
+    try ensureParentDir(for: outputPrefix)
+
+    print("========================================")
+    print("🎬  Fil:    \((inputFile as NSString).lastPathComponent)")
+    print("👂  Kilde:  \(sourceLang)")
+    print("🧠  whisper: \(whisperBin)")
+    print("📦  modell:  \(modelPath)")
+    print("========================================")
+    print("👂  Steg 1: Transkriberer til SRT...")
+
+    try runFfmpegToWhisperPipeline(
+        ffmpeg: ffmpegBin,
+        whisperCLI: whisperBin,
+        inputFile: inputFile,
+        modelPath: modelPath,
+        sourceLang: sourceLang,
+        batchSize: batchSize,
+        entropyThreshold: entropy,
+        outputPrefix: outputPrefix
+    )
+
+    let originalSrt = outputPrefix + ".srt"
+    if !fileExists(originalSrt) {
+        throw RuntimeError(description: "Transkribering ferdig, men fant ikke: \(originalSrt)")
+    }
+
+    print("✅  Transkribering ferdig: \(originalSrt)")
+    return originalSrt
+}
+
+func translateCommand(_ raw: [String]) throws {
+    let parsed = try parseArgs(raw)
+    if parsed.flags.contains("help") {
+        print(usage())
+        exit(0)
+    }
+    guard parsed.positionals.count >= 2 else {
+        throw RuntimeError(description: "Mangler input.srt eller målspråk.\n\n\(usage())")
+    }
+
+    let srtFile = expandTilde(parsed.positionals[0])
+    let targetLang = parsed.positionals[1]
+
+    guard fileExists(srtFile) else {
+        throw RuntimeError(description: "Finner ikke filen: \(srtFile)")
+    }
+
+    // Allow overriding OpenAI settings from CLI options or env
+    if let m = parsed.options["openai-model"], !m.isEmpty {
+        // We can't mutate env in-process; just inform.
+        print("ℹ️  Model override: Sett OPENAI_MODEL=\(m) som miljøvariabel om du vil tvinge den modellen.")
+    }
+
+    try translateSrtNative(inputFile: srtFile, targetLang: targetLang)
+}
+
+func runCommand(_ raw: [String]) throws {
+    let parsed = try parseArgs(raw)
+    if parsed.flags.contains("help") {
+        print(usage())
+        exit(0)
+    }
+    guard parsed.positionals.count >= 1 else {
+        throw RuntimeError(description: "Mangler videofil.\n\n\(usage())")
+    }
+
+    // Match old bash UX: run <file> [target] [source]
+    let inputFile = parsed.positionals[0]
+    let targetLang = parsed.positionals.count >= 2 ? parsed.positionals[1] : "no"
+    let sourceLang = parsed.positionals.count >= 3 ? parsed.positionals[2] : "auto"
+
+    // Forward everything after the positional args (keep option values!)
+    let forwarded = Array(raw.dropFirst(parsed.positionals.count))
+    let originalSrt = try transcribeCommand([inputFile, sourceLang] + forwarded)
+
+    if parsed.flags.contains("no-translate") {
+        print("✨  Ferdig (ingen oversettelse). Original: \(originalSrt)")
+        return
+    }
+
+    try translateCommand([originalSrt, targetLang] + forwarded)
+    print("✨  Alt ferdig!")
+}
+
+// MARK: - Entry
+
+@main
+enum Main {
+    static func main() {
+        do {
+            let args = Array(CommandLine.arguments.dropFirst())
+            if args.isEmpty {
+                print(usage())
+                return
+            }
+
+            let first = args[0]
+            let rest = Array(args.dropFirst())
+
+            switch first {
+            case "help", "--help", "-h":
+                print(usage())
+            case "transcribe":
+                _ = try transcribeCommand(rest)
+            case "translate":
+                try translateCommand(rest)
+            case "run":
+                try runCommand(rest)
+            default:
+                // Default to run for convenience: whisper-srt <file> no auto
+                try runCommand(args)
+            }
+        } catch {
+            let msg = String(describing: error)
+            FileHandle.standardError.write(Data(("❌  \(msg)\n").utf8))
+            exit(1)
+        }
+    }
+}
