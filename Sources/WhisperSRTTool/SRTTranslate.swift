@@ -373,6 +373,49 @@ func translateSrtNative(inputFile: String, targetLang: String) throws {
 
 // MARK: - Process running
 
+/// Tracks all spawned child processes so they can be terminated if the tool
+/// is interrupted (Ctrl-C). Without this, killing the wrapper leaves orphaned
+/// ffmpeg/whisper-cli processes running in the background.
+final class ProcessRegistry: @unchecked Sendable {
+    static let shared = ProcessRegistry()
+    private let lock = NSLock()
+    private var processes: [Process] = []
+
+    func add(_ p: Process) {
+        lock.lock(); processes.append(p); lock.unlock()
+    }
+
+    func remove(_ p: Process) {
+        lock.lock(); processes.removeAll { $0 === p }; lock.unlock()
+    }
+
+    /// SIGTERM all children, then SIGKILL any that are still alive.
+    func terminateAll() {
+        lock.lock(); let snapshot = processes; lock.unlock()
+        for p in snapshot where p.isRunning { p.terminate() }
+        usleep(200_000)
+        for p in snapshot where p.isRunning { kill(p.processIdentifier, SIGKILL) }
+    }
+}
+
+// Keep the dispatch sources alive for the lifetime of the process.
+nonisolated(unsafe) private var signalSources: [DispatchSourceSignal] = []
+
+/// Install handlers so interrupting the tool also stops any child processes.
+func installSignalHandlers() {
+    for sig in [SIGINT, SIGTERM] {
+        signal(sig, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+        src.setEventHandler {
+            FileHandle.standardError.write(Data("\n🛑  Avbryter — stopper underprosesser...\n".utf8))
+            ProcessRegistry.shared.terminateAll()
+            exit(130)
+        }
+        src.resume()
+        signalSources.append(src)
+    }
+}
+
 @discardableResult
 func runProcess(
     _ executable: String,
@@ -399,8 +442,10 @@ func runProcess(
     if let stdout { p.standardOutput = stdout }
     if let stderr { p.standardError = stderr }
 
+    ProcessRegistry.shared.add(p)
     try p.run()
     p.waitUntilExit()
+    ProcessRegistry.shared.remove(p)
     return p.terminationStatus
 }
 
@@ -412,7 +457,8 @@ func runFfmpegToWhisperPipeline(
     sourceLang: String,
     batchSize: Int,
     entropyThreshold: Double,
-    outputPrefix: String
+    outputPrefix: String,
+    extraWhisperArgs: [String] = []
 ) throws {
     // Many whisper-cli builds are more reliable when given a WAV file path (instead of stdin).
     // So we first extract a temp 16kHz mono WAV with ffmpeg, then run whisper-cli on that file.
@@ -467,8 +513,10 @@ func runFfmpegToWhisperPipeline(
     ffmpegProc.standardError = FileHandle.standardError
 
     print("🎧  Ekstraherer lyd (WAV): \(wavPath)")
+    ProcessRegistry.shared.add(ffmpegProc)
     try ffmpegProc.run()
     ffmpegProc.waitUntilExit()
+    ProcessRegistry.shared.remove(ffmpegProc)
 
     if ffmpegProc.terminationStatus != 0 {
         throw RuntimeError(description: "ffmpeg feilet (exit \(ffmpegProc.terminationStatus)).")
@@ -489,13 +537,15 @@ func runFfmpegToWhisperPipeline(
         "-osrt",
         "-f", wavPath,
         "-of", outputPrefix
-    ]
+    ] + extraWhisperArgs
     whisperProc.standardOutput = FileHandle.standardOutput
     whisperProc.standardError = FileHandle.standardError
 
     print("📝  Kjører whisper-cli på WAV...")
+    ProcessRegistry.shared.add(whisperProc)
     try whisperProc.run()
     whisperProc.waitUntilExit()
+    ProcessRegistry.shared.remove(whisperProc)
 
     if whisperProc.terminationStatus != 0 {
         throw RuntimeError(description: "whisper-cli feilet (exit \(whisperProc.terminationStatus)).")
@@ -518,7 +568,8 @@ func parseArgs(_ raw: [String]) throws -> ParsedArgs {
         if a.hasPrefix("--") {
             let key = String(a.dropFirst(2))
             // boolean flags
-            if key == "no-translate" || key == "srt-only" || key == "help" {
+            if key == "no-translate" || key == "srt-only" || key == "help"
+                || key == "suppress-nst" || key == "no-fallback" || key == "clean" {
                 out.flags.insert(key)
                 i += 1
                 continue
@@ -559,8 +610,15 @@ WhisperSRTTool — Swift SPM CLI som kjører ffmpeg → whisper.cpp → OpenAI (
 
 Bruk:
   whisper-srt run <videofil> [til_språk] [fra_språk] [--opsjoner]
+  whisper-srt run <videofil> [fra_språk] --srt-only [--opsjoner]
   whisper-srt transcribe <videofil> [fra_språk] [--opsjoner]
   whisper-srt translate <fil.srt> <til_språk> [--opsjoner]
+
+Språk:
+  --source <kode>          Talt språk i videoen (env/whisper -l). F.eks. da, en, no
+  --lang <kode>            Alias for --source
+  Tips: Sett alltid kildespråket for ikke-engelske filmer (f.eks. da for dansk),
+        ellers kan auto-deteksjon feile og gi "(speaking in foreign language)".
 
 Standard-opsjoner (kan også settes via miljøvariabler):
   --whisper-bin <path>     (env: WHISPER_BIN)
@@ -574,12 +632,24 @@ Whisper tuning:
   --batch-size <int>       (default: 5)
   --entropy <double>       (default: 2.4)
 
+Mot hallusinasjoner / gjentakelser (musikk/stillhet):
+  --clean                  Forhåndsinnstilling: -sns og -mc 0 (anbefalt for film)
+  --suppress-nst           Fjern ikke-tale-tokens, f.eks. (MUSIC), (FOOTSTEPS)
+  --max-context <int>      whisper -mc (0 = ikke bær tekst videre, demper looping)
+  --no-speech-thold <num>  whisper -nth (default 0.6)
+  --temperature <num>      whisper -tp (default 0.0)
+  --no-fallback            whisper -nf (ikke bruk temperatur-fallback)
+  --prompt "<tekst>"       Initiell prompt til whisper
+  --suppress-regex <re>    Undertrykk tokens som matcher regex
+
 Pipeline:
   --no-translate           Bare lag .<fra>.original.srt
-  --srt-only               Bare lag <videofil>.srt (ingen oversettelse)
+  --srt-only               Bare lag <videofil>.srt (ingen oversettelse).
+                           Andre posisjon = kildespråk, f.eks. run film.mp4 da --srt-only
 
 Eksempler:
   whisper-srt run film.mp4 no auto --whisper-bin ~/Developer/whisper.cpp/build/bin/whisper-cli --model ~/Developer/whisper.cpp/models/ggml-medium.bin
+  whisper-srt run film.mp4 da --srt-only --clean --model ~/Developer/whisper.cpp/models/ggml-large-v3-turbo.bin
   OPENAI_API_KEY=... OPENAI_MODEL=gpt-5-mini whisper-srt translate film.auto.original.srt no
 """#
 }
@@ -631,6 +701,37 @@ func transcribeCommand(_ raw: [String]) throws -> String {
     let batchSize = Int(parsed.options["batch-size"] ?? "5") ?? 5
     let entropy = Double(parsed.options["entropy"] ?? "2.4") ?? 2.4
 
+    // Extra whisper-cli tuning args, mainly to fight hallucinations and
+    // repetition loops on music / non-speech stretches.
+    var extraWhisperArgs: [String] = []
+    let clean = parsed.flags.contains("clean")
+
+    // --clean preset: suppress non-speech tokens (no more "(MUSIC)" / "(FOOTSTEPS)")
+    // and stop carrying decoded text forward, which causes runaway repetition.
+    if parsed.flags.contains("suppress-nst") || clean {
+        extraWhisperArgs += ["-sns"]
+    }
+    if let mc = parsed.options["max-context"] {
+        extraWhisperArgs += ["-mc", mc]
+    } else if clean {
+        extraWhisperArgs += ["-mc", "0"]
+    }
+    if let nth = parsed.options["no-speech-thold"] {
+        extraWhisperArgs += ["-nth", nth]
+    }
+    if let temp = parsed.options["temperature"] {
+        extraWhisperArgs += ["-tp", temp]
+    }
+    if parsed.flags.contains("no-fallback") {
+        extraWhisperArgs += ["-nf"]
+    }
+    if let prompt = parsed.options["prompt"], !prompt.isEmpty {
+        extraWhisperArgs += ["--prompt", prompt]
+    }
+    if let regex = parsed.options["suppress-regex"], !regex.isEmpty {
+        extraWhisperArgs += ["--suppress-regex", regex]
+    }
+
     let dir = (inputFile as NSString).deletingLastPathComponent
     let base = ((inputFile as NSString).lastPathComponent as NSString).deletingPathExtension
     let outputPrefix = parsed.options["output-prefix"]
@@ -655,7 +756,8 @@ func transcribeCommand(_ raw: [String]) throws -> String {
         sourceLang: sourceLang,
         batchSize: batchSize,
         entropyThreshold: entropy,
-        outputPrefix: outputPrefix
+        outputPrefix: outputPrefix,
+        extraWhisperArgs: extraWhisperArgs
     )
 
     let originalSrt = outputPrefix + ".srt"
@@ -703,17 +805,32 @@ func runCommand(_ raw: [String]) throws {
         throw RuntimeError(description: "Mangler videofil.\n\n\(usage())")
     }
 
-    // Match old bash UX: run <file> [target] [source]
+    let srtOnly = parsed.flags.contains("srt-only")
+
+    // Allow setting the source (spoken) language via --source/--lang for all modes.
+    let sourceOption = parsed.options["source"] ?? parsed.options["lang"]
+
     let inputFile = parsed.positionals[0]
-    let targetLang = parsed.positionals.count >= 2 ? parsed.positionals[1] : "no"
-    let sourceLang = parsed.positionals.count >= 3 ? parsed.positionals[2] : "auto"
+    let targetLang: String
+    let sourceLang: String
+    if srtOnly {
+        // No translation: there is no target language, so an optional second
+        // positional is interpreted as the SOURCE (spoken) language.
+        targetLang = ""
+        sourceLang = parsed.positionals.count >= 2 ? parsed.positionals[1]
+            : (sourceOption ?? "auto")
+    } else {
+        // Match old bash UX: run <file> [target] [source]
+        targetLang = parsed.positionals.count >= 2 ? parsed.positionals[1] : "no"
+        sourceLang = parsed.positionals.count >= 3 ? parsed.positionals[2]
+            : (sourceOption ?? "auto")
+    }
 
     // Forward everything after the positional args (keep option values!)
     var forwarded = Array(raw.dropFirst(parsed.positionals.count))
 
     // --srt-only: transkriber uten oversettelse, og navngi resultatet som
     // videofilen men med .srt-ending (f.eks. film.mp4 -> film.srt).
-    let srtOnly = parsed.flags.contains("srt-only")
     if srtOnly && parsed.options["output-prefix"] == nil {
         let expandedInput = expandTilde(inputFile)
         let dir = (expandedInput as NSString).deletingLastPathComponent
@@ -743,6 +860,7 @@ func runCommand(_ raw: [String]) throws {
 @main
 enum Main {
     static func main() {
+        installSignalHandlers()
         do {
             let args = Array(CommandLine.arguments.dropFirst())
             if args.isEmpty {
