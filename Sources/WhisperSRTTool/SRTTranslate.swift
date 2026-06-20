@@ -230,6 +230,18 @@ func computeSrtOutputPath(inputFile: String, targetLang: String) -> String {
     if inputFile.contains(".original.") {
         return inputFile.replacingOccurrences(of: ".original.", with: ".\(targetLang).")
     }
+    let nsPath = inputFile as NSString
+    if nsPath.pathExtension.lowercased() == "srt" {
+        let dir = nsPath.deletingLastPathComponent
+        let base = nsPath.lastPathComponent as NSString
+        let nameWithoutExtension = base.deletingPathExtension
+        let outputName = "\(nameWithoutExtension).\(targetLang).srt"
+
+        if dir.isEmpty || dir == "." {
+            return outputName
+        }
+        return (dir as NSString).appendingPathComponent(outputName)
+    }
     return inputFile + ".\(targetLang).srt"
 }
 
@@ -506,7 +518,7 @@ func parseArgs(_ raw: [String]) throws -> ParsedArgs {
         if a.hasPrefix("--") {
             let key = String(a.dropFirst(2))
             // boolean flags
-            if key == "no-translate" || key == "help" {
+            if key == "no-translate" || key == "srt-only" || key == "help" {
                 out.flags.insert(key)
                 i += 1
                 continue
@@ -564,6 +576,7 @@ Whisper tuning:
 
 Pipeline:
   --no-translate           Bare lag .<fra>.original.srt
+  --srt-only               Bare lag <videofil>.srt (ingen oversettelse)
 
 Eksempler:
   whisper-srt run film.mp4 no auto --whisper-bin ~/Developer/whisper.cpp/build/bin/whisper-cli --model ~/Developer/whisper.cpp/models/ggml-medium.bin
@@ -696,8 +709,25 @@ func runCommand(_ raw: [String]) throws {
     let sourceLang = parsed.positionals.count >= 3 ? parsed.positionals[2] : "auto"
 
     // Forward everything after the positional args (keep option values!)
-    let forwarded = Array(raw.dropFirst(parsed.positionals.count))
+    var forwarded = Array(raw.dropFirst(parsed.positionals.count))
+
+    // --srt-only: transkriber uten oversettelse, og navngi resultatet som
+    // videofilen men med .srt-ending (f.eks. film.mp4 -> film.srt).
+    let srtOnly = parsed.flags.contains("srt-only")
+    if srtOnly && parsed.options["output-prefix"] == nil {
+        let expandedInput = expandTilde(inputFile)
+        let dir = (expandedInput as NSString).deletingLastPathComponent
+        let base = ((expandedInput as NSString).lastPathComponent as NSString).deletingPathExtension
+        let prefix = (dir.isEmpty || dir == ".") ? base : "\(dir)/\(base)"
+        forwarded += ["--output-prefix", prefix]
+    }
+
     let originalSrt = try transcribeCommand([inputFile, sourceLang] + forwarded)
+
+    if srtOnly {
+        print("✨  Ferdig (ingen oversettelse). SRT: \(originalSrt)")
+        return
+    }
 
     if parsed.flags.contains("no-translate") {
         print("✨  Ferdig (ingen oversettelse). Original: \(originalSrt)")
